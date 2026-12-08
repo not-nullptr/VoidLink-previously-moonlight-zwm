@@ -1,0 +1,98 @@
+name: Release IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+
+concurrency:
+  group: release-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Show toolchain and project layout
+        run: |
+          xcodebuild -version
+          swift --version || true
+          xcodebuild -list -project VoidLink.xcodeproj || true
+
+      - name: Build for device (arm64, unsigned)
+        env:
+          CONFIG: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project VoidLink.xcodeproj \
+            -target VoidLink \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            SYMROOT="$PWD/build" \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Package IPA
+        env:
+          CONFIG: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          APP="$(find build -maxdepth 3 -name '*.app' -type d | head -n 1)"
+          test -n "$APP" || { echo "No .app produced"; ls -R build | head -50; exit 1; }
+          echo "Found app bundle: $APP"
+
+          PLIST="$APP/Info.plist"
+          BINARY="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+          echo "Bundle id : $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          echo "Version   : $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          echo "Minimum OS: $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST" 2>/dev/null || echo unset)"
+          echo "Archs     : $(lipo -archs "$APP/$BINARY")"
+
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          xattr -cr out/Payload || true
+          find out/Payload -name '*.dSYM' -prune -exec rm -rf {} + 2>/dev/null || true
+          find out/Payload -name '.DS_Store' -delete 2>/dev/null || true
+
+          cd out
+          zip -qryX "VoidLink-${CONFIG}-unsigned.ipa" Payload
+          cd ..
+          ls -lh out/*.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoidLink-${{ inputs.configuration }}-unsigned-ipa
+          path: out/VoidLink-*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 14
